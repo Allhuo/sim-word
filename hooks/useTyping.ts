@@ -28,6 +28,7 @@ export interface TypingState {
   currentCandidates: string[]; // 当前候选词
   progress: number;            // 进度百分比
   isWaitingForCommit: boolean; // 是否正在等待上屏（RIME自动拆分后）
+  currentSegmentCommitted: string; // 当前segment已上屏的文字（累积，用于跟随RIME的实际拆分）
 }
 
 export function useTyping(novelContent: string) {
@@ -44,6 +45,7 @@ export function useTyping(novelContent: string) {
     currentCandidates: [],
     progress: 0,
     isWaitingForCommit: false,
+    currentSegmentCommitted: '',
   });
 
   // 追踪上次的 committedText 长度，用于检测新的上屏文字
@@ -65,47 +67,97 @@ export function useTyping(novelContent: string) {
   }, [rime]);
 
   // 监听 RIME committedText 变化，处理文字上屏
-  // 注意：我们忽略 RIME 实际上屏的内容，使用预定的文字
+  // 核心改变：使用 RIME 实际返回的文字，而非预定义文本
   useEffect(() => {
     const currentCommittedLength = rime.committedText.length;
     if (currentCommittedLength > lastCommittedLengthRef.current) {
+      // 获取本次新上屏的文字
+      const newCommittedChars = rime.committedText.slice(lastCommittedLengthRef.current);
+      console.log(`[Typing] RIME 上屏新文字: "${newCommittedChars}"`);
       lastCommittedLengthRef.current = currentCommittedLength;
 
       setState(prev => {
         const currentSegment = prev.segments[prev.currentSegmentIndex];
         if (!currentSegment) {
           // 已经完成所有输入
+          console.log('[Typing] 所有输入已完成');
           return prev;
         }
 
-        // 使用预定的文字上屏（忽略 RIME 返回的内容）
-        const textToDisplay = currentSegment.text;
-        const newDisplayedText = prev.displayedText + textToDisplay;
+        // 累积本次上屏的文字到当前 segment
+        const accumulatedText = prev.currentSegmentCommitted + newCommittedChars;
+        console.log(`[Typing] 当前 segment "${currentSegment.text}" 已累积: "${accumulatedText}"`);
 
-        // 移动到下一个词段
-        const nextIndex = prev.currentSegmentIndex + 1;
-        const totalSegments = prev.segments.length;
+        // 检查是否完成当前 segment
+        if (accumulatedText === currentSegment.text) {
+          // ✅ 当前 segment 完整上屏，进入下一个 segment
+          console.log(`[Typing] ✅ Segment "${currentSegment.text}" 完成，进入下一个`);
 
-        return {
-          ...prev,
-          displayedText: newDisplayedText,
-          currentSegmentIndex: nextIndex,
-          currentLetterIndex: 0,  // 重置字母索引
-          currentPinyin: '',
-          currentCandidates: [],
-          currentStage: 'idle',
-          isAnimating: false,
-          progress: (nextIndex / totalSegments) * 100,
-          isWaitingForCommit: false,  // 清除等待上屏标志
-        };
+          const nextIndex = prev.currentSegmentIndex + 1;
+          const totalSegments = prev.segments.length;
+
+          // 清空 RIME 状态，准备下一个词的输入
+          rime.reset();
+          setTimeout(() => {
+            lastCommittedLengthRef.current = 0;
+          }, 0);
+
+          return {
+            ...prev,
+            displayedText: prev.displayedText + accumulatedText,
+            currentSegmentIndex: nextIndex,
+            currentLetterIndex: 0,
+            currentSegmentCommitted: '', // 重置累积文字
+            currentPinyin: '',
+            currentCandidates: [],
+            currentStage: 'idle',
+            isAnimating: false,
+            progress: (nextIndex / totalSegments) * 100,
+            isWaitingForCommit: false,
+          };
+        } else if (currentSegment.text.startsWith(accumulatedText)) {
+          // ⏳ 部分上屏，继续当前 segment
+          console.log(`[Typing] ⏳ Segment "${currentSegment.text}" 部分完成，已上屏 "${accumulatedText}"，继续输入剩余部分`);
+
+          // 清空 RIME 状态，让用户重新输入剩余拼音
+          rime.clearComposition();
+          setTimeout(() => {
+            lastCommittedLengthRef.current = 0;
+          }, 0);
+
+          // 计算已输入的拼音长度（按字符比例估算）
+          const pinyinLength = currentSegment.pinyin.replace(/\s/g, '').length;
+          const charProgress = accumulatedText.length / currentSegment.text.length;
+          const estimatedPinyinIndex = Math.floor(charProgress * pinyinLength);
+
+          console.log(`[Typing] 已上屏 ${accumulatedText.length}/${currentSegment.text.length} 字，估算拼音进度: ${estimatedPinyinIndex}/${pinyinLength}`);
+
+          return {
+            ...prev,
+            displayedText: prev.displayedText + newCommittedChars, // 显示本次上屏的文字
+            currentSegmentCommitted: accumulatedText, // 更新累积文字
+            currentLetterIndex: estimatedPinyinIndex, // 设置为估算的拼音进度
+            currentPinyin: '',
+            currentCandidates: [],
+            currentStage: 'idle',
+            isAnimating: false,
+            isWaitingForCommit: false,
+          };
+        } else {
+          // ❌ 累积的文字不匹配预期的 segment.text
+          console.error(`[Typing] ❌ 错误：累积文字 "${accumulatedText}" 不是 segment "${currentSegment.text}" 的前缀`);
+          console.error(`[Typing] 这可能是因为 RIME 返回了错误的文字，或者分词数据有误`);
+
+          // 仍然显示 RIME 返回的文字，但标记为错误状态
+          return {
+            ...prev,
+            displayedText: prev.displayedText + newCommittedChars,
+            currentSegmentCommitted: accumulatedText,
+            isAnimating: false,
+            isWaitingForCommit: false,
+          };
+        }
       });
-
-      // 清空 RIME 状态，准备下一个词的输入
-      rime.reset();  // reset() 会清空 committedText
-      // 延迟到下一帧重置计数器，确保 committedText 已被清空
-      setTimeout(() => {
-        lastCommittedLengthRef.current = 0;
-      }, 0);
     }
   }, [rime.committedText]);
 
@@ -121,15 +173,14 @@ export function useTyping(novelContent: string) {
 
       if (shouldResetIndex) {
         // RIME 自动拆分说明当前词已经部分上屏
-        // 注意：不设置 isWaitingForCommit，因为 isAutoSplit 检测已经足够阻止智能选择触发
-        // 设置 isWaitingForCommit 可能导致死锁（如果 committedText 未更新）
-        console.log(`[Typing] 检测到 RIME 自动拆分：preedit 从 "${prev.currentPinyin}" 变为 "${rime.preedit}"，跳过本轮更新`);
+        // 立即重置 currentLetterIndex 防止 handleKeyPress 用旧索引值触发智能选择
+        console.log(`[Typing] 检测到 RIME 自动拆分：preedit 从 "${prev.currentPinyin}" 变为 "${rime.preedit}"，重置 currentLetterIndex`);
         return {
           ...prev,
           currentPinyin: rime.preedit,
           currentCandidates: rime.candidates,
           currentStage: rime.candidates.length > 0 ? 'candidates' : (rime.preedit ? 'typing' : prev.currentStage),
-          // 不设置 isWaitingForCommit
+          currentLetterIndex: 0,  // 立即重置索引，防止 race condition
         };
       }
 
@@ -303,10 +354,10 @@ export function useTyping(novelContent: string) {
                         preeditWithoutSpaces.length > 0 &&
                         preeditWithoutSpaces.length < prevPreeditWithoutSpaces.length;
 
-    console.log(`[Typing Debug] currentLetterIndex=${state.currentLetterIndex}, pinyin="${currentSegment.pinyin}", pinyin.length=${currentSegment.pinyin.length}, preedit="${rime.preedit}", prevPreedit="${state.currentPinyin}", isFullyTyped=${isFullyTyped}, isAutoSplit=${isAutoSplit}, isWaitingForCommit=${state.isWaitingForCommit}`);
+    console.log(`[Typing Debug] currentLetterIndex=${state.currentLetterIndex}, pinyin="${currentSegment.pinyin}", pinyin.length=${currentSegment.pinyin.length}, preedit="${rime.preedit}", prevPreedit="${state.currentPinyin}", isFullyTyped=${isFullyTyped}, isAutoSplit=${isAutoSplit}, isWaitingForCommit=${state.isWaitingForCommit}, currentSegmentCommitted="${state.currentSegmentCommitted}"`);
 
-    if (isFullyTyped && !isAutoSplit && !state.isWaitingForCommit) {
-      // 拼音已完成、未自动拆分、且不在等待上屏，智能选择候选词
+    if (isFullyTyped && !isAutoSplit && !state.isWaitingForCommit && state.currentSegmentCommitted === '') {
+      // 拼音已完成、未自动拆分、不在等待上屏、且未部分上屏，智能选择候选词
       console.log('[Typing] 拼音已完成，智能选择候选词');
 
       // 双重检查：防止状态未更新导致的重复触发
@@ -384,6 +435,7 @@ export function useTyping(novelContent: string) {
       currentCandidates: [],
       progress: 0,
       isWaitingForCommit: false,
+      currentSegmentCommitted: '',
     });
     rime.reset();
     lastCommittedLengthRef.current = 0;

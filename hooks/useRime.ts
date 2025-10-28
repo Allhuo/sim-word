@@ -11,6 +11,7 @@ export interface RimeState {
   preedit: string;           // 当前拼音（会逐字母增长）
   candidates: string[];      // 候选词列表
   committedText: string;     // 已上屏的文字
+  lastHead: string;          // 上一次的 head 值，用于检测变化（避免重复累加）
   pageInfo: {                // 分页信息
     currentPage: number;     // 当前页码（从0开始）
     isLastPage: boolean;     // 是否最后一页
@@ -26,6 +27,7 @@ export function useRime() {
     preedit: '',
     candidates: [],
     committedText: '',
+    lastHead: '',  // 追踪上一次的 head 值，避免重复累加
     pageInfo: {
       currentPage: 0,
       isLastPage: true,
@@ -108,8 +110,41 @@ export function useRime() {
       setState(prev => {
         const newState = { ...prev };
 
-        // 优先检查上屏文字（My RIME 的 committed 字段）
+        // 优先检查 My RIME 的 head 字段（选择候选词后的部分上屏）
+        // 注意：head 字段会在每次按键后持续返回，我们需要检测它是否改变
+        if ('head' in result && result.head && result.head !== prev.lastHead) {
+          console.log(`[useRime] ✅ 检测到 head 字段变化，部分上屏: "${result.head}" (上次: "${prev.lastHead}")`);
+          newState.lastHead = result.head;  // 更新 lastHead 到 state
+          newState.committedText = prev.committedText + result.head;
+          // head 上屏后，preedit 是 body，candidates 保留（因为还有剩余拼音）
+          newState.preedit = result.body || '';
+          newState.candidates = result.candidates?.map(c => c.text) || [];
+          newState.pageInfo = {
+            currentPage: result.page || 0,
+            isLastPage: result.isLastPage ?? true,
+            pageSize: result.candidates?.length || 5,
+          };
+          console.log(`[useRime] 更新后 committedText: "${newState.committedText}", preedit: "${newState.preedit}"`);
+          return newState;
+        }
+
+        // head 字段存在但未改变，只更新 preedit 和 candidates（不累加 committedText）
+        if ('head' in result && result.head === prev.lastHead) {
+          console.log(`[useRime] head 字段未变化 ("${result.head}")，跳过重复累加`);
+          newState.preedit = result.body || '';
+          newState.candidates = result.candidates?.map(c => c.text) || [];
+          newState.pageInfo = {
+            currentPage: result.page || 0,
+            isLastPage: result.isLastPage ?? true,
+            pageSize: result.candidates?.length || 5,
+          };
+          return newState;
+        }
+
+        // 检查上屏文字（My RIME 的 committed 字段）
         if ('committed' in result && result.committed) {
+          console.log(`[useRime] 完全上屏 (committed): "${result.committed}"`);
+          newState.lastHead = '';  // 清空 head 追踪，因为已经完全上屏
           newState.committedText = prev.committedText + result.committed;
           newState.preedit = '';
           newState.candidates = [];
@@ -118,6 +153,8 @@ export function useRime() {
 
         // 检查标准 librime 格式的上屏文字
         if (result.commit?.text) {
+          console.log(`[useRime] 完全上屏 (commit.text): "${result.commit.text}"`);
+          newState.lastHead = '';  // 清空 head 追踪，因为已经完全上屏
           newState.committedText = prev.committedText + result.commit.text;
           newState.preedit = '';
           newState.candidates = [];
@@ -212,6 +249,7 @@ export function useRime() {
       preedit: '',
       candidates: [],
       committedText: '',
+      lastHead: '',  // 清空 head 追踪
       pageInfo: {
         currentPage: 0,
         isLastPage: true,

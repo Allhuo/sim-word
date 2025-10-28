@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>RIME Worker Test</title>
+</head>
+<body>
+  <h1>RIME Worker Test</h1>
+  <div id="status">Loading...</div>
+  <div id="log" style="white-space: pre-wrap; font-family: monospace; font-size: 12px; margin-top: 20px;"></div>
+
+  <script type="module">
+    const log = (msg) => {
+      const logDiv = document.getElementById('log');
+      logDiv.textContent += new Date().toISOString() + ' - ' + msg + '\n';
+      console.log(msg);
+    };
+
+    const statusDiv = document.getElementById('status');
+
+    try {
+      log('Creating Worker...');
+      const worker = new Worker('/rime/worker.js');
+
+      worker.onmessage = (event) => {
+        log('Worker message: ' + JSON.stringify(event.data));
+      };
+
+      worker.onerror = (error) => {
+        log('Worker error: ' + error.message);
+        statusDiv.textContent = 'Error: ' + error.message;
+        statusDiv.style.color = 'red';
+      };
+
+      log('Worker created successfully');
+      statusDiv.textContent = 'Worker created, waiting for messages...';
+      statusDiv.style.color = 'blue';
+
+    } catch (error) {
+      log('Failed to create worker: ' + error.message);
+      statusDiv.textContent = 'Failed: ' + error.message;
+      statusDiv.style.color = 'red';
+    }
+  </script>
+</body>
+</html>

@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRime } from './useRime';
+import { novelSegments } from '@/data/novel-content';
 
 // 词段定义（拼音 + 对应文字）
 export interface WordSegment {
@@ -24,21 +25,8 @@ export interface TypingState {
 export function useTyping(novelContent: string) {
   const rime = useRime();
 
-  // 示例：预定义的拼音序列（后续可以从 novelContent 自动生成）
-  const exampleSegments: WordSegment[] = [
-    { pinyin: 'jintian', text: '今天' },
-    { pinyin: 'tianqi', text: '天气' },
-    { pinyin: 'hen', text: '很' },
-    { pinyin: 'hao', text: '好' },
-    { pinyin: '', text: '，' },  // 标点符号
-    { pinyin: 'wo', text: '我' },
-    { pinyin: 'hen', text: '很' },
-    { pinyin: 'kaixin', text: '开心' },
-    { pinyin: '', text: '。' },
-  ];
-
   const [state, setState] = useState<TypingState>({
-    segments: exampleSegments,
+    segments: novelSegments,
     currentSegmentIndex: 0,
     currentLetterIndex: 0,
     displayedText: '',
@@ -199,20 +187,8 @@ export function useTyping(novelContent: string) {
 
   // 重置
   const reset = useCallback(() => {
-    const exampleSegments: WordSegment[] = [
-      { pinyin: 'jintian', text: '今天' },
-      { pinyin: 'tianqi', text: '天气' },
-      { pinyin: 'hen', text: '很' },
-      { pinyin: 'hao', text: '好' },
-      { pinyin: '', text: '，' },
-      { pinyin: 'wo', text: '我' },
-      { pinyin: 'hen', text: '很' },
-      { pinyin: 'kaixin', text: '开心' },
-      { pinyin: '', text: '。' },
-    ];
-
     setState({
-      segments: exampleSegments,
+      segments: novelSegments,
       currentSegmentIndex: 0,
       currentLetterIndex: 0,
       displayedText: '',

@@ -27,6 +27,7 @@ export interface TypingState {
   currentPinyin: string;       // 当前拼音（会逐字母增长）
   currentCandidates: string[]; // 当前候选词
   progress: number;            // 进度百分比
+  isWaitingForCommit: boolean; // 是否正在等待上屏（RIME自动拆分后）
 }
 
 export function useTyping(novelContent: string) {
@@ -42,6 +43,7 @@ export function useTyping(novelContent: string) {
     currentPinyin: '',
     currentCandidates: [],
     progress: 0,
+    isWaitingForCommit: false,
   });
 
   // 追踪上次的 committedText 长度，用于检测新的上屏文字
@@ -94,6 +96,7 @@ export function useTyping(novelContent: string) {
           currentStage: 'idle',
           isAnimating: false,
           progress: (nextIndex / totalSegments) * 100,
+          isWaitingForCommit: false,  // 清除等待上屏标志
         };
       });
 
@@ -108,12 +111,37 @@ export function useTyping(novelContent: string) {
 
   // 监听 RIME preedit 和 candidates 变化，更新输入法UI
   useEffect(() => {
-    setState(prev => ({
-      ...prev,
-      currentPinyin: rime.preedit,
-      currentCandidates: rime.candidates,
-      currentStage: rime.candidates.length > 0 ? 'candidates' : (rime.preedit ? 'typing' : prev.currentStage),
-    }));
+    setState(prev => {
+      // 检测 preedit 长度变化：如果突然变短，说明有部分上屏（RIME自动拆分）
+      // 此时需要重置 currentLetterIndex，以便继续输入剩余部分
+      const preeditWithoutSpaces = rime.preedit.replace(/\s/g, '');
+      const shouldResetIndex = prev.currentPinyin &&
+                               preeditWithoutSpaces.length > 0 &&
+                               preeditWithoutSpaces.length < prev.currentPinyin.replace(/\s/g, '').length;
+
+      if (shouldResetIndex) {
+        // RIME 自动拆分说明当前词已经部分上屏
+        // 注意：不设置 isWaitingForCommit，因为 isAutoSplit 检测已经足够阻止智能选择触发
+        // 设置 isWaitingForCommit 可能导致死锁（如果 committedText 未更新）
+        console.log(`[Typing] 检测到 RIME 自动拆分：preedit 从 "${prev.currentPinyin}" 变为 "${rime.preedit}"，跳过本轮更新`);
+        return {
+          ...prev,
+          currentPinyin: rime.preedit,
+          currentCandidates: rime.candidates,
+          currentStage: rime.candidates.length > 0 ? 'candidates' : (rime.preedit ? 'typing' : prev.currentStage),
+          // 不设置 isWaitingForCommit
+        };
+      }
+
+      return {
+        ...prev,
+        currentPinyin: rime.preedit,
+        currentCandidates: rime.candidates,
+        currentStage: rime.candidates.length > 0 ? 'candidates' : (rime.preedit ? 'typing' : prev.currentStage),
+        // 不修改 isWaitingForCommit，保持原值
+        // 该标志只在两个地方清除：1. 上屏后（committedText useEffect） 2. 用户重置
+      };
+    });
   }, [rime.preedit, rime.candidates]);
 
   // 辅助函数：在当前页查找目标词，返回候选词索引（1-9）或 -1
@@ -137,13 +165,10 @@ export function useTyping(novelContent: string) {
     return -1;
   }, []);
 
-  // 辅助函数：翻页查找目标词
-  const searchWithPagination = useCallback(async (targetText: string, wordSegment: WordSegment): Promise<number> => {
+  // 辅助函数：翻页查找目标词（持续翻页直到找到或到最后一页）
+  const searchWithPagination = useCallback(async (targetText: string): Promise<number> => {
     let pagesSearched = 0;
-
-    // 判断是否为单字：单字持续翻页直到找到，多字词最多翻3页
-    const isSingleChar = wordSegment.chars && wordSegment.chars.length === 1;
-    const maxPages = isSingleChar ? Infinity : 3;
+    const MAX_PAGES = 50; // 设置最大翻页次数，防止死循环
 
     // 先检查当前页 - 使用 rime.candidates 获取最新数据
     let candidateIndex = findCandidateIndex(targetText, rime.candidates);
@@ -152,8 +177,14 @@ export function useTyping(novelContent: string) {
       return candidateIndex;
     }
 
-    // 翻页查找
-    while (pagesSearched < maxPages && !rime.pageInfo.isLastPage) {
+    // 安全检查：如果候选词列表为空，不要翻页
+    if (rime.candidates.length === 0) {
+      console.warn(`[Typing] ⚠️ 候选词列表为空，无法翻页查找 "${targetText}"`);
+      return -1;
+    }
+
+    // 持续翻页查找，直到找到或到最后一页
+    while (!rime.pageInfo.isLastPage && pagesSearched < MAX_PAGES) {
       console.log(`[Typing] 翻页查找 "${targetText}"，当前第 ${pagesSearched + 1} 页...`);
 
       // 翻页并获取新的候选词列表（直接返回，不依赖state更新）
@@ -164,6 +195,12 @@ export function useTyping(novelContent: string) {
 
       pagesSearched++;
 
+      // 安全检查：如果翻页后返回空列表或异常结果（如 "="），停止翻页
+      if (newCandidates.length === 0 || newCandidates[0] === '=') {
+        console.warn(`[Typing] ⚠️ 翻页返回异常结果，停止翻页`);
+        break;
+      }
+
       // 检查新页面 - 使用返回的新候选词数据
       candidateIndex = findCandidateIndex(targetText, newCandidates);
       if (candidateIndex !== -1) {
@@ -172,13 +209,64 @@ export function useTyping(novelContent: string) {
       }
     }
 
-    console.log(`[Typing] 翻了 ${pagesSearched} 页${rime.pageInfo.isLastPage ? '（已到最后一页）' : ''}，未找到 "${targetText}"`);
+    if (pagesSearched >= MAX_PAGES) {
+      console.warn(`[Typing] ⚠️ 已翻页 ${MAX_PAGES} 次，达到上限，停止查找 "${targetText}"`);
+    } else {
+      console.log(`[Typing] 翻了 ${pagesSearched} 页${rime.pageInfo.isLastPage ? '（已到最后一页）' : ''}，未找到 "${targetText}"`);
+    }
     return -1;
   }, [findCandidateIndex, rime]);
+
+  // 递进式查找：优先检查第一页的部分匹配，避免翻页导致 RIME 拆分变化
+  const searchWithProgressiveFallback = useCallback(async (wordSegment: WordSegment): Promise<number> => {
+    console.log(`[Typing] ========== 开始递进式查找 "${wordSegment.text}" ==========`);
+
+    // 策略A: 先在当前页（第一页）按优先级检查所有可能的匹配
+    console.log(`[Typing] 步骤1: 在当前页检查所有可能的匹配（避免翻页导致拆分变化）`);
+
+    // 1.1 检查完整词
+    let candidateIndex = findCandidateIndex(wordSegment.text, rime.candidates);
+    if (candidateIndex !== -1) {
+      console.log(`[Typing] ✓ 在当前页找到完整词 "${wordSegment.text}"，位置: ${candidateIndex}`);
+      return candidateIndex;
+    }
+
+    // 1.2 如果当前页没有完整词，检查部分匹配（从长到短）
+    if (wordSegment.chars && wordSegment.chars.length > 1) {
+      for (let len = wordSegment.chars.length - 1; len >= 1; len--) {
+        const partialText = wordSegment.chars.slice(0, len).map(c => c.text).join('');
+        candidateIndex = findCandidateIndex(partialText, rime.candidates);
+        if (candidateIndex !== -1) {
+          console.log(`[Typing] ✓ 在当前页找到部分匹配 "${partialText}"（${len}字），位置: ${candidateIndex}，RIME 将保留剩余拼音`);
+          return candidateIndex;
+        }
+      }
+    }
+
+    // 策略B: 如果当前页完全没有任何匹配，才翻页查找完整词
+    console.log(`[Typing] 步骤2: 当前页无匹配，翻页查找完整词 "${wordSegment.text}"`);
+    candidateIndex = await searchWithPagination(wordSegment.text);
+    if (candidateIndex !== -1) {
+      console.log(`[Typing] ✓ 翻页后找到完整词 "${wordSegment.text}"`);
+      return candidateIndex;
+    }
+
+    // 策略C: 翻页后仍未找到完整词，说明词库没有这个词
+    // 注意：此时不要再翻页查找部分词，因为拆分已经变了
+    // 理论上第一页应该有单字，如果到这里说明有问题
+    console.error(`[Typing] ⚠️ 递进式查找失败: "${wordSegment.text}" 及其部分组合都未找到`);
+    return -1;
+  }, [findCandidateIndex, searchWithPagination, rime]);
 
   // 处理按键 - 核心逻辑：忽略用户实际按键，使用预定的拼音
   const handleKeyPress = useCallback(async (key: string) => {
     if (!rime.isReady || state.isAnimating) {
+      return;
+    }
+
+    // 如果在等待上屏，忽略所有按键输入（防止死锁）
+    if (state.isWaitingForCommit) {
+      console.log('[Typing] 正在等待上屏，忽略按键');
       return;
     }
 
@@ -206,9 +294,26 @@ export function useTyping(novelContent: string) {
     }
 
     // 检查拼音是否已输入完毕
-    if (state.currentLetterIndex >= currentSegment.pinyin.length) {
-      // 拼音已完成，用户再按任意键 → 智能选择候选词
+    // 但要排除RIME自动拆分的情况（preedit从长变短，说明部分已上屏）
+    const preeditWithoutSpaces = rime.preedit.replace(/\s/g, '');
+    const prevPreeditWithoutSpaces = state.currentPinyin.replace(/\s/g, '');
+    const isFullyTyped = state.currentLetterIndex >= currentSegment.pinyin.length;
+    // 正确的自动拆分检测：preedit是否从长变短
+    const isAutoSplit = state.currentPinyin &&
+                        preeditWithoutSpaces.length > 0 &&
+                        preeditWithoutSpaces.length < prevPreeditWithoutSpaces.length;
+
+    console.log(`[Typing Debug] currentLetterIndex=${state.currentLetterIndex}, pinyin="${currentSegment.pinyin}", pinyin.length=${currentSegment.pinyin.length}, preedit="${rime.preedit}", prevPreedit="${state.currentPinyin}", isFullyTyped=${isFullyTyped}, isAutoSplit=${isAutoSplit}, isWaitingForCommit=${state.isWaitingForCommit}`);
+
+    if (isFullyTyped && !isAutoSplit && !state.isWaitingForCommit) {
+      // 拼音已完成、未自动拆分、且不在等待上屏，智能选择候选词
       console.log('[Typing] 拼音已完成，智能选择候选词');
+
+      // 双重检查：防止状态未更新导致的重复触发
+      if (state.isAnimating) {
+        console.warn('[Typing] 正在处理中，忽略重复触发');
+        return;
+      }
 
       // 检查是否有候选词
       if (state.currentCandidates.length === 0) {
@@ -216,26 +321,25 @@ export function useTyping(novelContent: string) {
         return;
       }
 
+      // 检查 RIME 的候选词列表（更可靠）
+      if (rime.candidates.length === 0) {
+        console.warn('[Typing] RIME 候选词列表为空，跳过');
+        return;
+      }
+
       setState(prev => ({ ...prev, isAnimating: true }));
 
       try {
-        // 先在当前页查找目标词 - 使用 rime.candidates 获取最新数据
-        let candidateIndex = findCandidateIndex(currentSegment.text, rime.candidates);
-
-        if (candidateIndex === -1) {
-          // 当前页没找到，开始翻页查找（单字会持续翻页，多字词最多翻3页）
-          console.log(`[Typing] 当前页未找到 "${currentSegment.text}"，开始翻页查找...`);
-          candidateIndex = await searchWithPagination(currentSegment.text, currentSegment);
-        }
+        // 使用递进式查找：完整词 → 部分词 → 单字
+        const candidateIndex = await searchWithProgressiveFallback(currentSegment);
 
         if (candidateIndex !== -1) {
-          // 找到了！选择该候选词
-          console.log(`[Typing] ✓ 找到 "${currentSegment.text}"，位置: ${candidateIndex}`);
+          // 找到了！选择该候选词（可能是完整词，也可能是部分词）
+          console.log(`[Typing] ✓ 选择候选词，位置: ${candidateIndex}`);
           await rime.processKey(String(candidateIndex));
         } else {
-          // 翻页后仍未找到（极端情况），选择第一个候选词，让 RIME 自动处理拆分
-          console.log(`[Typing] ⚠️ 未找到 "${currentSegment.text}"，选择第一个候选词，由 RIME 自动拆分`);
-          await rime.processKey('1');
+          // 理论上不应该到这里，因为单字必定能找到
+          console.error(`[Typing] ⚠️ 递进式查找完全失败，这不应该发生`);
         }
 
         setState(prev => ({ ...prev, isAnimating: false }));
@@ -265,7 +369,7 @@ export function useTyping(novelContent: string) {
       console.error('[Typing] Error processing key:', error);
       setState(prev => ({ ...prev, isAnimating: false, currentStage: 'idle' }));
     }
-  }, [rime, state.isAnimating, state.currentSegmentIndex, state.currentLetterIndex, state.segments, state.currentCandidates, findCandidateIndex, searchWithPagination]);
+  }, [rime, state.isAnimating, state.currentSegmentIndex, state.currentLetterIndex, state.segments, state.currentCandidates, searchWithProgressiveFallback]);
 
   // 重置
   const reset = useCallback(() => {
@@ -279,6 +383,7 @@ export function useTyping(novelContent: string) {
       currentPinyin: '',
       currentCandidates: [],
       progress: 0,
+      isWaitingForCommit: false,
     });
     rime.reset();
     lastCommittedLengthRef.current = 0;

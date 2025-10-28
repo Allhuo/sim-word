@@ -11,6 +11,11 @@ export interface RimeState {
   preedit: string;           // 当前拼音（会逐字母增长）
   candidates: string[];      // 候选词列表
   committedText: string;     // 已上屏的文字
+  pageInfo: {                // 分页信息
+    currentPage: number;     // 当前页码（从0开始）
+    isLastPage: boolean;     // 是否最后一页
+    pageSize: number;        // 每页候选词数量
+  };
 }
 
 export function useRime() {
@@ -21,6 +26,11 @@ export function useRime() {
     preedit: '',
     candidates: [],
     committedText: '',
+    pageInfo: {
+      currentPage: 0,
+      isLastPage: true,
+      pageSize: 5,
+    },
   });
 
   const initPromiseRef = useRef<Promise<void> | null>(null);
@@ -61,11 +71,11 @@ export function useRime() {
     return initPromiseRef.current;
   }, [state.isReady, state.isInitializing]);
 
-  // 处理按键输入
-  const processKey = useCallback(async (key: string): Promise<void> => {
+  // 处理按键输入 - 返回新的候选词列表以避免React state异步更新的问题
+  const processKey = useCallback(async (key: string): Promise<string[]> => {
     if (!state.isReady) {
       console.warn('[useRime] RIME not ready, ignoring key:', key);
-      return;
+      return [];
     }
 
     console.log('[useRime] Processing key:', key);
@@ -74,7 +84,27 @@ export function useRime() {
       console.log('[useRime] Process result:', result);
       console.log('[useRime] Full result JSON:', JSON.stringify(result, null, 2));
 
-      // 更新状态
+      // 提取候选词列表
+      let newCandidates: string[] = [];
+      if ('context' in result && result.context) {
+        // 标准 librime 格式
+        newCandidates = result.context.menu.candidates.map(c => c.text) || [];
+      } else if ('body' in result && result.candidates) {
+        // My RIME 格式
+        newCandidates = result.candidates.map(c => c.text) || [];
+      }
+
+      // 输出候选词的 Unicode 信息，帮助调试字体问题
+      if (newCandidates.length > 0) {
+        const candidatesWithUnicode = newCandidates.map((text, index) => ({
+          index: index + 1,
+          text: text,
+          unicode: Array.from(text).map(char => `U+${char.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`).join(' ')
+        }));
+        console.log('[useRime] Candidates with Unicode:', candidatesWithUnicode);
+      }
+
+      // 更新状态（异步）
       setState(prev => {
         const newState = { ...prev };
 
@@ -99,24 +129,43 @@ export function useRime() {
           // 标准 librime 格式
           newState.preedit = result.context.composition.preedit || '';
           newState.candidates = result.context.menu.candidates.map(c => c.text) || [];
+          newState.pageInfo = {
+            currentPage: result.context.menu.page_no || 0,
+            isLastPage: result.context.menu.is_last_page ?? true,
+            pageSize: result.context.menu.page_size || 5,
+          };
         } else if ('body' in result) {
           // My RIME 格式
           newState.preedit = result.body || '';
           newState.candidates = result.candidates?.map(c => c.text) || [];
+          newState.pageInfo = {
+            currentPage: result.page || 0,
+            isLastPage: result.isLastPage ?? true,
+            pageSize: result.candidates?.length || 5,
+          };
         } else {
           // 没有有效数据，说明输入结束
           newState.preedit = '';
           newState.candidates = [];
+          newState.pageInfo = {
+            currentPage: 0,
+            isLastPage: true,
+            pageSize: 5,
+          };
         }
 
         return newState;
       });
+
+      // 立即返回新的候选词列表（同步），不等待setState完成
+      return newCandidates;
     } catch (error) {
       console.error('Error processing key:', error);
       setState(prev => ({
         ...prev,
         error: error instanceof Error ? error.message : 'Error processing key',
       }));
+      return [];
     }
   }, [state.isReady]);
 
@@ -163,8 +212,30 @@ export function useRime() {
       preedit: '',
       candidates: [],
       committedText: '',
+      pageInfo: {
+        currentPage: 0,
+        isLastPage: true,
+        pageSize: 5,
+      },
     });
   }, [state.isReady, state.isInitializing]);
+
+  // 翻页 - 返回新的候选词列表
+  const changePage = useCallback(async (isNext: boolean): Promise<string[]> => {
+    if (!state.isReady) {
+      console.warn('[useRime] RIME not ready, ignoring page change');
+      return [];
+    }
+
+    try {
+      // 使用 RIME 的翻页按键：= 为下一页，- 为上一页
+      const pageKey = isNext ? '=' : '-';
+      return await processKey(pageKey);
+    } catch (error) {
+      console.error('Error changing page:', error);
+      return [];
+    }
+  }, [state.isReady, processKey]);
 
   // 组件卸载时清理
   useEffect(() => {
@@ -180,5 +251,6 @@ export function useRime() {
     selectCandidate,
     clearComposition,
     reset,
+    changePage,
   };
 }

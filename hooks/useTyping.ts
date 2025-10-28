@@ -4,10 +4,17 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRime } from './useRime';
 import { novelSegments } from '@/data/novel-content';
 
+// 字符段定义
+export interface CharSegment {
+  pinyin: string;  // 单字拼音
+  text: string;    // 单个汉字
+}
+
 // 词段定义（拼音 + 对应文字）
 export interface WordSegment {
-  pinyin: string;  // 拼音，如 "jintian"
+  pinyin: string;  // 词的完整拼音，如 "jintian"
   text: string;    // 对应的中文，如 "今天"
+  chars: CharSegment[];  // 字级别拆分（用于单字输入）
 }
 
 export interface TypingState {
@@ -109,6 +116,66 @@ export function useTyping(novelContent: string) {
     }));
   }, [rime.preedit, rime.candidates]);
 
+  // 辅助函数：在当前页查找目标词，返回候选词索引（1-9）或 -1
+  // 接受 candidates 参数以避免状态同步延迟问题
+  const findCandidateIndex = useCallback((targetText: string, candidates: string[]): number => {
+    console.log(`[findCandidateIndex] 查找目标: "${targetText}" (Unicode: ${Array.from(targetText).map(c => 'U+' + c.charCodeAt(0).toString(16).toUpperCase()).join(' ')})`);
+    console.log(`[findCandidateIndex] 候选词列表:`, candidates.map((c, i) => ({
+      index: i + 1,
+      text: c,
+      unicode: Array.from(c).map(ch => 'U+' + ch.charCodeAt(0).toString(16).toUpperCase()).join(' '),
+      match: c === targetText
+    })));
+
+    const index = candidates.findIndex(c => c === targetText);
+    if (index !== -1 && index < 5) {
+      // 找到了，返回按键索引（1-5）
+      console.log(`[findCandidateIndex] ✓ 找到匹配，索引: ${index + 1}`);
+      return index + 1;
+    }
+    console.log(`[findCandidateIndex] ✗ 未找到匹配`);
+    return -1;
+  }, []);
+
+  // 辅助函数：翻页查找目标词
+  const searchWithPagination = useCallback(async (targetText: string, wordSegment: WordSegment): Promise<number> => {
+    let pagesSearched = 0;
+
+    // 判断是否为单字：单字持续翻页直到找到，多字词最多翻3页
+    const isSingleChar = wordSegment.chars && wordSegment.chars.length === 1;
+    const maxPages = isSingleChar ? Infinity : 3;
+
+    // 先检查当前页 - 使用 rime.candidates 获取最新数据
+    let candidateIndex = findCandidateIndex(targetText, rime.candidates);
+    if (candidateIndex !== -1) {
+      console.log(`[Typing] 在当前页找到目标词 "${targetText}"，位置: ${candidateIndex}`);
+      return candidateIndex;
+    }
+
+    // 翻页查找
+    while (pagesSearched < maxPages && !rime.pageInfo.isLastPage) {
+      console.log(`[Typing] 翻页查找 "${targetText}"，当前第 ${pagesSearched + 1} 页...`);
+
+      // 翻页并获取新的候选词列表（直接返回，不依赖state更新）
+      const newCandidates = await rime.changePage(true);
+
+      // 添加延迟，让用户看到翻页过程
+      await new Promise(resolve => setTimeout(resolve, 200));
+
+      pagesSearched++;
+
+      // 检查新页面 - 使用返回的新候选词数据
+      candidateIndex = findCandidateIndex(targetText, newCandidates);
+      if (candidateIndex !== -1) {
+        console.log(`[Typing] 在第 ${pagesSearched + 1} 页找到 "${targetText}"，位置: ${candidateIndex}`);
+        return candidateIndex;
+      }
+    }
+
+    console.log(`[Typing] 翻了 ${pagesSearched} 页${rime.pageInfo.isLastPage ? '（已到最后一页）' : ''}，未找到 "${targetText}"`);
+    return -1;
+  }, [findCandidateIndex, rime]);
+
   // 处理按键 - 核心逻辑：忽略用户实际按键，使用预定的拼音
   const handleKeyPress = useCallback(async (key: string) => {
     if (!rime.isReady || state.isAnimating) {
@@ -140,8 +207,8 @@ export function useTyping(novelContent: string) {
 
     // 检查拼音是否已输入完毕
     if (state.currentLetterIndex >= currentSegment.pinyin.length) {
-      // 拼音已完成，用户再按任意键 → 自动选择第一个候选词
-      console.log('[Typing] 拼音已完成，自动选择候选词');
+      // 拼音已完成，用户再按任意键 → 智能选择候选词
+      console.log('[Typing] 拼音已完成，智能选择候选词');
 
       // 检查是否有候选词
       if (state.currentCandidates.length === 0) {
@@ -152,10 +219,25 @@ export function useTyping(novelContent: string) {
       setState(prev => ({ ...prev, isAnimating: true }));
 
       try {
-        // 使用数字键 "1" 选择第一个候选词（更可靠）
-        await rime.processKey('1');
+        // 先在当前页查找目标词 - 使用 rime.candidates 获取最新数据
+        let candidateIndex = findCandidateIndex(currentSegment.text, rime.candidates);
 
-        // 状态会在 useEffect (监听 committedText) 中自动更新
+        if (candidateIndex === -1) {
+          // 当前页没找到，开始翻页查找（单字会持续翻页，多字词最多翻3页）
+          console.log(`[Typing] 当前页未找到 "${currentSegment.text}"，开始翻页查找...`);
+          candidateIndex = await searchWithPagination(currentSegment.text, currentSegment);
+        }
+
+        if (candidateIndex !== -1) {
+          // 找到了！选择该候选词
+          console.log(`[Typing] ✓ 找到 "${currentSegment.text}"，位置: ${candidateIndex}`);
+          await rime.processKey(String(candidateIndex));
+        } else {
+          // 翻页后仍未找到（极端情况），选择第一个候选词，让 RIME 自动处理拆分
+          console.log(`[Typing] ⚠️ 未找到 "${currentSegment.text}"，选择第一个候选词，由 RIME 自动拆分`);
+          await rime.processKey('1');
+        }
+
         setState(prev => ({ ...prev, isAnimating: false }));
       } catch (error) {
         console.error('[Typing] Error selecting candidate:', error);
@@ -183,7 +265,7 @@ export function useTyping(novelContent: string) {
       console.error('[Typing] Error processing key:', error);
       setState(prev => ({ ...prev, isAnimating: false, currentStage: 'idle' }));
     }
-  }, [rime, state.isAnimating, state.currentSegmentIndex, state.currentLetterIndex, state.segments]);
+  }, [rime, state.isAnimating, state.currentSegmentIndex, state.currentLetterIndex, state.segments, state.currentCandidates, findCandidateIndex, searchWithPagination]);
 
   // 重置
   const reset = useCallback(() => {

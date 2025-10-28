@@ -91,6 +91,11 @@ class RimeAPI {
         await this.callWorkerFunction('setIME', 'luna_pinyin');
         console.log('[RIME API] ✅ IME set successfully');
 
+        // 设置每页显示 5 个候选词
+        console.log('[RIME API] Setting page size to 5 candidates...');
+        await this.callWorkerFunction('setPageSize', 5);
+        console.log('[RIME API] ✅ Page size set to 5');
+
         this.isInitialized = true;
         console.log('[RIME API] ========== RIME Initialized Successfully ==========');
       } catch (error) {

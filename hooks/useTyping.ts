@@ -51,6 +51,9 @@ export function useTyping(novelContent: string) {
   // 追踪上次的 committedText 长度，用于检测新的上屏文字
   const lastCommittedLengthRef = useRef(0);
 
+  // 防止 React 并发渲染导致重复选择剩余部分
+  const isSelectingRemainingRef = useRef(false);
+
   // 初始化 RIME
   useEffect(() => {
     console.log('[useTyping] RIME state - isReady:', rime.isReady, 'isInitializing:', rime.isInitializing);
@@ -117,31 +120,49 @@ export function useTyping(novelContent: string) {
           };
         } else if (currentSegment.text.startsWith(accumulatedText)) {
           // ⏳ 部分上屏，继续当前 segment
-          console.log(`[Typing] ⏳ Segment "${currentSegment.text}" 部分完成，已上屏 "${accumulatedText}"，继续输入剩余部分`);
+          console.log(`[Typing] ⏳ Segment "${currentSegment.text}" 部分完成，已上屏 "${accumulatedText}"，RIME 已保留剩余拼音`);
 
-          // 清空 RIME 状态，让用户重新输入剩余拼音
-          rime.clearComposition();
-          setTimeout(() => {
-            lastCommittedLengthRef.current = 0;
-          }, 0);
+          // 计算剩余文字
+          const remainingText = currentSegment.text.slice(accumulatedText.length);
+          console.log(`[Typing] 剩余文字: "${remainingText}"，当前 RIME candidates:`, rime.candidates);
 
-          // 计算已输入的拼音长度（按字符比例估算）
+          // 从 RIME 已返回的 candidates 中查找剩余文字
+          const candidateIndex = rime.candidates.findIndex(c => c === remainingText);
+
+          if (candidateIndex !== -1 && !isSelectingRemainingRef.current) {
+            // 找到了！立即选择剩余部分
+            console.log(`[Typing] ✓ 自动选择剩余部分 "${remainingText}"，位置: ${candidateIndex + 1}`);
+
+            // 使用 ref 防止重复调用
+            isSelectingRemainingRef.current = true;
+
+            // 直接调用，不用 setTimeout
+            rime.processKey(String(candidateIndex + 1)).then(() => {
+              // 选择完成后重置 ref
+              isSelectingRemainingRef.current = false;
+            }).catch((error) => {
+              console.error('[Typing] 选择剩余部分失败:', error);
+              isSelectingRemainingRef.current = false;
+            });
+          } else if (candidateIndex === -1) {
+            console.warn(`[Typing] ⚠️ 未在候选词中找到剩余文字 "${remainingText}"`);
+          } else {
+            console.log(`[Typing] 跳过重复选择（ref 保护）`);
+          }
+
+          // 计算已输入的拼音长度
           const pinyinLength = currentSegment.pinyin.replace(/\s/g, '').length;
-          const charProgress = accumulatedText.length / currentSegment.text.length;
-          const estimatedPinyinIndex = Math.floor(charProgress * pinyinLength);
-
-          console.log(`[Typing] 已上屏 ${accumulatedText.length}/${currentSegment.text.length} 字，估算拼音进度: ${estimatedPinyinIndex}/${pinyinLength}`);
 
           return {
             ...prev,
             displayedText: prev.displayedText + newCommittedChars, // 显示本次上屏的文字
             currentSegmentCommitted: accumulatedText, // 更新累积文字
-            currentLetterIndex: estimatedPinyinIndex, // 设置为估算的拼音进度
+            currentLetterIndex: pinyinLength, // 设置为完整长度（因为RIME保留了剩余拼音）
             currentPinyin: '',
             currentCandidates: [],
             currentStage: 'idle',
             isAnimating: false,
-            isWaitingForCommit: false,
+            isWaitingForCommit: true, // 等待剩余部分上屏
           };
         } else {
           // ❌ 累积的文字不匹配预期的 segment.text
@@ -289,6 +310,32 @@ export function useTyping(novelContent: string) {
         candidateIndex = findCandidateIndex(partialText, rime.candidates);
         if (candidateIndex !== -1) {
           console.log(`[Typing] ✓ 在当前页找到部分匹配 "${partialText}"（${len}字），位置: ${candidateIndex}，RIME 将保留剩余拼音`);
+
+          // 立即选择部分匹配，processKey 会同步返回新的候选词列表
+          const newCandidates = await rime.processKey(String(candidateIndex));
+          console.log(`[Typing] 已选择部分匹配 "${partialText}"，RIME 返回新候选词:`, newCandidates);
+
+          // 计算剩余文字
+          const remainingText = wordSegment.chars.slice(len).map(c => c.text).join('');
+          console.log(`[Typing] 剩余文字: "${remainingText}"`);
+
+          // 在新候选词列表中查找剩余文字（不依赖 React state）
+          const remainingIndex = newCandidates.findIndex(c => c === remainingText);
+
+          if (remainingIndex !== -1 && !isSelectingRemainingRef.current) {
+            console.log(`[Typing] ✓ 找到剩余部分 "${remainingText}"，数组索引: ${remainingIndex}，按键: ${remainingIndex + 1}`);
+            isSelectingRemainingRef.current = true;
+
+            await rime.processKey(String(remainingIndex + 1)).then(() => {
+              isSelectingRemainingRef.current = false;
+            }).catch((error) => {
+              console.error('[Typing] 选择剩余部分失败:', error);
+              isSelectingRemainingRef.current = false;
+            });
+          } else if (remainingIndex === -1) {
+            console.warn(`[Typing] ⚠️ 未在候选词中找到剩余文字 "${remainingText}"`);
+          }
+
           return candidateIndex;
         }
       }
@@ -439,6 +486,7 @@ export function useTyping(novelContent: string) {
     });
     rime.reset();
     lastCommittedLengthRef.current = 0;
+    isSelectingRemainingRef.current = false;
   }, [rime]);
 
   // 退格

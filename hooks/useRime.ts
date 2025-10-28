@@ -110,13 +110,14 @@ export function useRime() {
       setState(prev => {
         const newState = { ...prev };
 
-        // 优先检查 My RIME 的 head 字段（选择候选词后的部分上屏）
-        // 注意：head 字段会在每次按键后持续返回，我们需要检测它是否改变
+        // 优先检查 My RIME 的 head 字段（选择候选词后的中间状态）
+        // 注意：head 字段只是中间状态，不是真正的上屏，不应该累加到 committedText
+        // 只有 committed 字段才是真正的上屏
         if ('head' in result && result.head && result.head !== prev.lastHead) {
-          console.log(`[useRime] ✅ 检测到 head 字段变化，部分上屏: "${result.head}" (上次: "${prev.lastHead}")`);
+          console.log(`[useRime] ✅ 检测到 head 字段变化（中间状态）: "${result.head}" (上次: "${prev.lastHead}")`);
           newState.lastHead = result.head;  // 更新 lastHead 到 state
-          newState.committedText = prev.committedText + result.head;
-          // head 上屏后，preedit 是 body，candidates 保留（因为还有剩余拼音）
+          // ❌ 不累加到 committedText！head 不是真正的上屏
+          // head 状态下，preedit 是 body，candidates 保留（因为还有剩余拼音）
           newState.preedit = result.body || '';
           newState.candidates = result.candidates?.map(c => c.text) || [];
           newState.pageInfo = {
@@ -124,7 +125,7 @@ export function useRime() {
             isLastPage: result.isLastPage ?? true,
             pageSize: result.candidates?.length || 5,
           };
-          console.log(`[useRime] 更新后 committedText: "${newState.committedText}", preedit: "${newState.preedit}"`);
+          console.log(`[useRime] head 中间状态，preedit: "${newState.preedit}"，candidates: ${newState.candidates.length} 个`);
           return newState;
         }
 

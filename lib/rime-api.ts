@@ -159,9 +159,38 @@ class RimeAPI {
 
   /**
    * 处理按键输入
+   * @param key 按键字符或特殊键名（如 'Backspace', 'Escape', 'Delete'等）
    */
   async processKey(key: string): Promise<RimeProcessResult> {
-    const result = await this.callWorkerFunction('process', key);
+    // 将特殊键名转换为 RIME 的花括号格式
+    let processedKey = key;
+
+    // 特殊键映射表
+    const specialKeys: Record<string, string> = {
+      'Backspace': '{BackSpace}',
+      'BackSpace': '{BackSpace}',
+      'Delete': '{Delete}',
+      'Escape': '{Escape}',
+      'Enter': '{Return}',
+      'Return': '{Return}',
+      'Tab': '{Tab}',
+      'Space': '{space}',
+      ' ': ' ',  // 空格字符直接保持
+      'ArrowLeft': '{Left}',
+      'ArrowRight': '{Right}',
+      'ArrowUp': '{Up}',
+      'ArrowDown': '{Down}',
+      'Home': '{Home}',
+      'End': '{End}',
+      'PageUp': '{Page_Up}',
+      'PageDown': '{Page_Down}',
+    };
+
+    if (specialKeys[key]) {
+      processedKey = specialKeys[key];
+    }
+
+    const result = await this.callWorkerFunction('process', processedKey);
     return result as RimeProcessResult;
   }
 
@@ -192,6 +221,7 @@ class RimeAPI {
    * 清空当前输入
    */
   async clearComposition(): Promise<void> {
+    // Escape 会被 processKey 自动转换为 {Escape}
     await this.processKey('Escape');
   }
 

@@ -12,7 +12,7 @@ export default function InputMethodSimulator({ pinyin, candidates, stage }: Inpu
   }
 
   return (
-    <span className="inline-block relative">
+    <span className="inline relative">
       {/* 拼音显示（带下划线） - 会逐字母增长 */}
       {stage === 'typing' && pinyin && (
         <span className="border-b-2 border-dashed border-blue-400 px-1 bg-blue-50 text-blue-900">

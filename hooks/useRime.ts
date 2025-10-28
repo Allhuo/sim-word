@@ -78,11 +78,20 @@ export function useRime() {
       setState(prev => {
         const newState = { ...prev };
 
-        // 如果有文字上屏
+        // 优先检查上屏文字（My RIME 的 committed 字段）
+        if ('committed' in result && result.committed) {
+          newState.committedText = prev.committedText + result.committed;
+          newState.preedit = '';
+          newState.candidates = [];
+          return newState;
+        }
+
+        // 检查标准 librime 格式的上屏文字
         if (result.commit?.text) {
           newState.committedText = prev.committedText + result.commit.text;
           newState.preedit = '';
           newState.candidates = [];
+          return newState;
         }
 
         // 更新拼音和候选词 - 支持两种格式
@@ -94,13 +103,6 @@ export function useRime() {
           // My RIME 格式
           newState.preedit = result.body || '';
           newState.candidates = result.candidates?.map(c => c.text) || [];
-
-          // 处理 My RIME 的上屏文本（如果有 committed 字段）
-          if ('committed' in result && result.committed) {
-            newState.committedText = prev.committedText + result.committed;
-            newState.preedit = '';
-            newState.candidates = [];
-          }
         } else {
           // 没有有效数据，说明输入结束
           newState.preedit = '';

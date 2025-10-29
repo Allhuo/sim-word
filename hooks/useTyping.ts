@@ -590,6 +590,11 @@ export function useTyping(novelContent: string) {
     // 如果在词段开头，返回上一个词段
     if (state.currentSegmentIndex > 0) {
       console.log('[Typing] 退格：返回上一个词段，重新输入');
+
+      // 先清空 RIME 输入缓冲区（避免残留字母）
+      await rime.clearComposition();
+      console.log('[Typing] 已清空 RIME 缓冲区');
+
       const prevSegmentIndex = state.currentSegmentIndex - 1;
       const prevSegment = state.segments[prevSegmentIndex];
 
@@ -602,9 +607,6 @@ export function useTyping(novelContent: string) {
         currentCandidates: [],
         currentStage: 'idle',
       }));
-
-      // 清空 RIME 状态
-      rime.reset();
     }
   }, [state.isAnimating, state.currentLetterIndex, state.currentSegmentIndex, state.segments, rime]);
 

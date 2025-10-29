@@ -238,7 +238,9 @@ export function useTyping(novelContent: string) {
   }, []);
 
   // 辅助函数：翻页查找目标词（持续翻页直到找到或到最后一页）
-  const searchWithPagination = useCallback(async (targetText: string): Promise<number> => {
+  // 支持部分匹配，避免RIME拆字导致的死循环
+  const searchWithPagination = useCallback(async (wordSegment: WordSegment): Promise<number> => {
+    const targetText = wordSegment.text;
     let pagesSearched = 0;
     const MAX_PAGES = 50; // 设置最大翻页次数，防止死循环
 
@@ -273,11 +275,51 @@ export function useTyping(novelContent: string) {
         break;
       }
 
-      // 检查新页面 - 使用返回的新候选词数据
+      // 1. 先检查完整词
       candidateIndex = findCandidateIndex(targetText, newCandidates);
       if (candidateIndex !== -1) {
-        console.log(`[Typing] 在第 ${pagesSearched + 1} 页找到 "${targetText}"，位置: ${candidateIndex}`);
+        console.log(`[Typing] 在第 ${pagesSearched + 1} 页找到完整词 "${targetText}"，位置: ${candidateIndex}`);
         return candidateIndex;
+      }
+
+      // 2. ⭐ 新增：检查部分匹配（从长到短），复用小溪流逻辑
+      if (wordSegment.chars && wordSegment.chars.length > 1) {
+        for (let len = wordSegment.chars.length - 1; len >= 1; len--) {
+          const partialText = wordSegment.chars.slice(0, len).map(c => c.text).join('');
+          candidateIndex = findCandidateIndex(partialText, newCandidates);
+
+          if (candidateIndex !== -1) {
+            console.log(`[Typing] ✓ 在第 ${pagesSearched + 1} 页找到部分匹配 "${partialText}"（${len}字），位置: ${candidateIndex}，RIME 将保留剩余拼音`);
+
+            // 立即选择部分匹配，processKey 会同步返回新的候选词列表
+            const updatedCandidates = await rime.processKey(String(candidateIndex));
+            console.log(`[Typing] 已选择部分匹配 "${partialText}"，RIME 返回新候选词:`, updatedCandidates);
+
+            // 计算剩余文字
+            const remainingText = wordSegment.chars.slice(len).map(c => c.text).join('');
+            console.log(`[Typing] 剩余文字: "${remainingText}"`);
+
+            // 在新候选词列表中查找剩余文字（不依赖 React state）
+            const remainingIndex = updatedCandidates.findIndex(c => c === remainingText);
+
+            if (remainingIndex !== -1 && !isSelectingRemainingRef.current) {
+              console.log(`[Typing] ✓ 找到剩余部分 "${remainingText}"，数组索引: ${remainingIndex}，按键: ${remainingIndex + 1}`);
+              isSelectingRemainingRef.current = true;
+
+              await rime.processKey(String(remainingIndex + 1)).then(() => {
+                isSelectingRemainingRef.current = false;
+              }).catch((error) => {
+                console.error('[Typing] 选择剩余部分失败:', error);
+                isSelectingRemainingRef.current = false;
+              });
+            } else if (remainingIndex === -1) {
+              console.warn(`[Typing] ⚠️ 未在候选词中找到剩余文字 "${remainingText}"`);
+            }
+
+            // 部分匹配已处理完成，返回成功标记
+            return candidateIndex;
+          }
+        }
       }
     }
 
@@ -287,7 +329,7 @@ export function useTyping(novelContent: string) {
       console.log(`[Typing] 翻了 ${pagesSearched} 页${rime.pageInfo.isLastPage ? '（已到最后一页）' : ''}，未找到 "${targetText}"`);
     }
     return -1;
-  }, [findCandidateIndex, rime]);
+  }, [findCandidateIndex, rime, isSelectingRemainingRef]);
 
   // 递进式查找：优先检查第一页的部分匹配，避免翻页导致 RIME 拆分变化
   const searchWithProgressiveFallback = useCallback(async (wordSegment: WordSegment): Promise<number> => {
@@ -341,17 +383,54 @@ export function useTyping(novelContent: string) {
       }
     }
 
-    // 策略B: 如果当前页完全没有任何匹配，才翻页查找完整词
-    console.log(`[Typing] 步骤2: 当前页无匹配，翻页查找完整词 "${wordSegment.text}"`);
-    candidateIndex = await searchWithPagination(wordSegment.text);
+    // 策略B: 如果当前页完全没有任何匹配，才翻页查找（支持部分匹配）
+    console.log(`[Typing] 步骤2: 当前页无匹配，翻页查找 "${wordSegment.text}"（支持部分匹配）`);
+    candidateIndex = await searchWithPagination(wordSegment);
     if (candidateIndex !== -1) {
-      console.log(`[Typing] ✓ 翻页后找到完整词 "${wordSegment.text}"`);
+      console.log(`[Typing] ✓ 翻页后找到匹配 "${wordSegment.text}"`);
       return candidateIndex;
     }
 
-    // 策略C: 翻页后仍未找到完整词，说明词库没有这个词
-    // 注意：此时不要再翻页查找部分词，因为拆分已经变了
-    // 理论上第一页应该有单字，如果到这里说明有问题
+    // 策略C: 翻页后仍未找到完整词，在当前页检查部分匹配（可能RIME返回了单字）
+    console.log(`[Typing] 步骤3: 翻页后未找到完整词，检查当前页的部分匹配`);
+    if (wordSegment.chars && wordSegment.chars.length > 1) {
+      for (let len = wordSegment.chars.length - 1; len >= 1; len--) {
+        const partialText = wordSegment.chars.slice(0, len).map(c => c.text).join('');
+        candidateIndex = findCandidateIndex(partialText, rime.candidates);
+        if (candidateIndex !== -1) {
+          console.log(`[Typing] ✓ 翻页后在当前页找到部分匹配 "${partialText}"（${len}字），位置: ${candidateIndex}`);
+
+          // 立即选择部分匹配，processKey 会同步返回新的候选词列表
+          const newCandidates = await rime.processKey(String(candidateIndex));
+          console.log(`[Typing] 已选择部分匹配 "${partialText}"，RIME 返回新候选词:`, newCandidates);
+
+          // 计算剩余文字
+          const remainingText = wordSegment.chars.slice(len).map(c => c.text).join('');
+          console.log(`[Typing] 剩余文字: "${remainingText}"`);
+
+          // 在新候选词列表中查找剩余文字（不依赖 React state）
+          const remainingIndex = newCandidates.findIndex(c => c === remainingText);
+
+          if (remainingIndex !== -1 && !isSelectingRemainingRef.current) {
+            console.log(`[Typing] ✓ 找到剩余部分 "${remainingText}"，数组索引: ${remainingIndex}，按键: ${remainingIndex + 1}`);
+            isSelectingRemainingRef.current = true;
+
+            await rime.processKey(String(remainingIndex + 1)).then(() => {
+              isSelectingRemainingRef.current = false;
+            }).catch((error) => {
+              console.error('[Typing] 选择剩余部分失败:', error);
+              isSelectingRemainingRef.current = false;
+            });
+          } else if (remainingIndex === -1) {
+            console.warn(`[Typing] ⚠️ 未在候选词中找到剩余文字 "${remainingText}"`);
+          }
+
+          return candidateIndex;
+        }
+      }
+    }
+
+    // 策略D: 所有策略都失败
     console.error(`[Typing] ⚠️ 递进式查找失败: "${wordSegment.text}" 及其部分组合都未找到`);
     return -1;
   }, [findCandidateIndex, searchWithPagination, rime]);
